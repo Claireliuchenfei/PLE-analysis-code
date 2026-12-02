@@ -1,0 +1,211 @@
+---
+title: "PLE: basic trajectory analysis"
+output: html_document
+---
+
+Core Slingshot and optional CytoTRACE calculations from the deidentified PBMC
+object. Slingshot uses the UMAP stored in the supplied object. The script does
+not rebuild lineage-specific coordinates.
+
+CytoTRACE retains the completed 9v9 workflow: RNA counts, stratified sampling
+of at most 45 cells per patient-condition-state, a double-precision input matrix,
+and the original local variance-compatibility wrapper. It runs on one core by
+default. Outputs are analysis tables and RDS results.
+
+```{r working_directory, include=FALSE}
+if(dir.exists("scripts") && file.exists("tmp/20260730.pbmc.seurat.annotated.rds")){
+  knitr::opts_knit$set(root.dir = normalizePath("scripts"))
+  setwd("scripts")
+}
+```
+
+## Input
+
+```{r setup}
+source("00_setup.R")
+
+pbmc <- load_pbmc()
+neu <- subset(pbmc, subset = cell_type_combined1 %in% NEU_STATES)
+neu$neutrophil_state <- factor(as.character(neu$cell_type_combined1), levels = NEU_STATES)
+out_dir <- "../output/04_trajectory"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create("../tmp", showWarnings = FALSE)
+```
+
+## CytoTRACE helpers from the completed 9v9 analysis
+
+The count reader distinguishes Seurat RNA assay classes explicitly. The
+compatibility wrapper supplies a local variance function using `stats::cov(x, x)`;
+it leaves the installed CytoTRACE namespace unchanged.
+
+```{r cytotrace_helpers}
+get_counts_from_rna <- function(seu){
+  assay_obj <- seu[["RNA"]]
+
+  if(inherits(assay_obj, "Assay5")){
+    counts <- SeuratObject::LayerData(
+      assay_obj,
+      layer = "counts"
+    )
+  } else {
+    counts <- seu@assays$RNA@counts
+  }
+
+  counts
+}
+
+# Original local compatibility wrapper for affected variance implementations.
+make_cytotrace_r44_compatible <- function(){
+  cytotrace_fun <- CytoTRACE::CytoTRACE
+
+  compat_env <- new.env(
+    parent = environment(cytotrace_fun)
+  )
+
+  compat_env$var <- function(
+    x,
+    y = NULL,
+    na.rm = FALSE,
+    use
+  ){
+    use_now <- if(!missing(use)){
+      use
+    } else if(isTRUE(na.rm)){
+      "complete.obs"
+    } else {
+      "everything"
+    }
+
+    if(is.null(y)){
+      return(
+        stats::cov(
+          x,
+          x,
+          use = use_now,
+          method = "pearson"
+        )
+      )
+    }
+
+    stats::cov(
+      x,
+      y,
+      use = use_now,
+      method = "pearson"
+    )
+  }
+
+  environment(cytotrace_fun) <- compat_env
+  cytotrace_fun
+}
+
+extract_cytotrace_score <- function(results, expected_cells){
+  score <- NULL
+
+  if(is.numeric(results)){
+    score <- results
+  }
+
+  if(is.list(results) && !is.null(results$CytoTRACE)){
+    score <- results$CytoTRACE
+  }
+
+  if(is.null(score) && is.list(results)){
+    candidate_names <- c(
+      "cytotrace",
+      "CytoTRACEscore",
+      "score",
+      "scores"
+    )
+
+    for(nm in candidate_names){
+      if(!is.null(results[[nm]]) && is.numeric(results[[nm]])){
+        score <- results[[nm]]
+        break
+      }
+    }
+  }
+
+  if(is.null(score)){
+    stop(
+      "Unable to identify the CytoTRACE score vector. Returned names: ",
+      paste(names(results), collapse = ", "),
+      call. = FALSE
+    )
+  }
+
+  score <- as.numeric(score)
+
+  if(length(score) != length(expected_cells)){
+    stop(
+      "CytoTRACE score length does not equal the number of input cells.",
+      call. = FALSE
+    )
+  }
+
+  names(score) <- expected_cells
+  score
+}
+```
+
+## Slingshot
+
+```{r slingshot}
+library(SingleCellExperiment)
+library(slingshot)
+sce <- as.SingleCellExperiment(neu, assay = "RNA")
+reducedDim(sce, "UMAP") <- Embeddings(neu, "umap")
+sce <- slingshot(sce, reducedDim = "UMAP", clusterLabels = sce$neutrophil_state,
+                 start.clus = "Neu_Precursor", end.clus = NULL)
+pseudotime <- slingPseudotime(sce)
+trajectory_data <- cbind(neu@meta.data, as.data.frame(pseudotime))
+write.csv(trajectory_data, file.path(out_dir, "Slingshot_cell_pseudotime.csv"), row.names = TRUE)
+dir.create("../tmp", showWarnings = FALSE)
+saveRDS(sce, "../tmp/PLE_basic_Slingshot.rds")
+```
+
+## Optional CytoTRACE
+
+Run this section after `setup` and `cytotrace_helpers`; the Slingshot calculation
+is independent. CytoTRACE uses the original fixed seed and sampling procedure.
+
+```{r CytoTRACE}
+CYTOTRACE_MAX_PER_STRATUM <- 45L
+CYTOTRACE_NCORES <- 1L
+CYTOTRACE_ENABLE_FAST <- FALSE
+
+cyto_meta <- neu@meta.data %>%
+  tibble::rownames_to_column("cell")
+set.seed(1234)
+cyto_cells <- cyto_meta %>%
+  dplyr::group_by(patient, group, neutrophil_state) %>%
+  dplyr::group_split() %>%
+  lapply(function(x) {
+    sample(x$cell, size = min(nrow(x), CYTOTRACE_MAX_PER_STRATUM), replace = FALSE)
+  }) %>%
+  unlist(use.names = FALSE)
+
+counts_sparse <- get_counts_from_rna(neu)
+mat <- as.matrix(counts_sparse[, cyto_cells, drop = FALSE])
+storage.mode(mat) <- "double"
+stopifnot(
+  is.matrix(mat), is.double(mat),
+  identical(colnames(mat), cyto_cells),
+  !anyNA(mat), all(is.finite(range(mat))), min(mat) >= 0
+)
+message("CytoTRACE input: ", nrow(mat), " genes x ", ncol(mat), " cells.")
+
+# Call the original 9v9 compatibility function, rather than the namespace function.
+cytotrace_fun <- make_cytotrace_r44_compatible()
+cyto <- cytotrace_fun(
+  mat = mat,
+  ncores = CYTOTRACE_NCORES,
+  enableFast = CYTOTRACE_ENABLE_FAST
+)
+cyto_score <- extract_cytotrace_score(cyto, cyto_cells)
+cyto_meta <- neu@meta.data[cyto_cells, , drop = FALSE] %>%
+  tibble::rownames_to_column("cell")
+cyto_meta$CytoTRACE <- as.numeric(cyto_score[cyto_meta$cell])
+write.csv(cyto_meta, file.path(out_dir, "CytoTRACE_cell_scores.csv"), row.names = FALSE)
+saveRDS(cyto, "../tmp/PLE_basic_CytoTRACE.rds")
+```
