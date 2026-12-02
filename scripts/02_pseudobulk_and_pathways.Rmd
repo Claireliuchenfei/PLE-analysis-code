@@ -1,0 +1,740 @@
+---
+title: "PLE: pseudobulk differential expression and pathways"
+output: html_document
+---
+
+保留核心edgeR模型：状态身份比较按患者×时间点阻断；前后比较按患者配对。GO/其他基因集富集、MME表达指标和Mono/Neu前体比较按原分析代码整理。
+
+```{r working_directory, include=FALSE}
+if(dir.exists("scripts") && file.exists("tmp/20260730.pbmc.seurat.annotated.rds")){
+  knitr::opts_knit$set(root.dir = normalizePath("scripts"))
+  setwd("scripts")
+}
+```
+
+## 读取对象及参数
+
+```{r setup}
+source("00_setup.R")
+library(edgeR)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+pbmc <- load_pbmc()
+out_dir <- "../output/02_pseudobulk_and_pathways"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+TARGET_STATE <- "NAMPT+MME+ Neu"
+MIN_CELLS_IDENTITY <- 10L
+HAS_MSIGDBR <- requireNamespace("msigdbr", quietly = TRUE)
+RUN_ORA <- TRUE
+```
+
+## 富集辅助函数
+
+```{r pathway_helpers}
+sanitize_filename <- function(x){
+  x <- gsub("\\+", "pos", x)
+  x <- gsub("/", "_", x)
+  x <- gsub("[^A-Za-z0-9_]+", "_", x)
+  x <- gsub("_+", "_", x)
+  gsub("_$", "", x)
+}
+
+make_rank_vector <- function(edger_table){
+  stopifnot(all(c("gene", "logFC", "PValue") %in% colnames(edger_table)))
+  if("F" %in% colnames(edger_table)){
+    rank_df <- edger_table %>%
+      transmute(
+        gene = as.character(gene),
+        rank_metric = sign(logFC) * sqrt(pmax(as.numeric(F), 0))
+      )
+  } else {
+    rank_df <- edger_table %>%
+      transmute(
+        gene = as.character(gene),
+        rank_metric = sign(logFC) * -log10(pmax(as.numeric(PValue), 1e-300))
+      )
+  }
+  rank_df <- rank_df %>%
+    filter(!is.na(gene), gene != "", is.finite(rank_metric)) %>%
+    group_by(gene) %>%
+    slice_max(order_by = abs(rank_metric), n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    arrange(desc(rank_metric))
+  stats::setNames(rank_df$rank_metric, rank_df$gene)
+}
+
+rank_symbol_to_entrez <- function(rank_symbol){
+  map <- suppressMessages(
+    clusterProfiler::bitr(
+      names(rank_symbol),
+      fromType = "SYMBOL",
+      toType = "ENTREZID",
+      OrgDb = org.Hs.eg.db::org.Hs.eg.db
+    )
+  )
+  if(nrow(map) == 0) return(numeric(0))
+  tmp <- tibble(
+    SYMBOL = names(rank_symbol),
+    rank_metric = as.numeric(rank_symbol)
+  ) %>%
+    inner_join(as_tibble(map), by = "SYMBOL") %>%
+    group_by(ENTREZID) %>%
+    slice_max(abs(rank_metric), n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    arrange(desc(rank_metric))
+  stats::setNames(tmp$rank_metric, tmp$ENTREZID)
+}
+
+run_gsea_go_bp <- function(rank_symbol, prefix){
+  rank_entrez <- rank_symbol_to_entrez(rank_symbol)
+  if(length(rank_entrez) < 100L){
+    message("Skip GO-BP GSEA for ", prefix, ": fewer than 100 ranked ENTREZ genes.")
+    return(NULL)
+  }
+  g <- suppressMessages(
+    clusterProfiler::gseGO(
+      geneList = sort(rank_entrez, decreasing = TRUE),
+      OrgDb = org.Hs.eg.db::org.Hs.eg.db,
+      keyType = "ENTREZID",
+      ont = "BP",
+      minGSSize = 10,
+      maxGSSize = 500,
+      pvalueCutoff = 1,
+      pAdjustMethod = "BH",
+      eps = 0,
+      verbose = FALSE
+    )
+  )
+  df <- as.data.frame(g) %>% as_tibble()
+  write.csv(df, file.path(out_dir, paste0(prefix, "_GSEA_GO_BP.csv")), row.names = FALSE)
+  df
+}
+
+get_msigdbr_raw <- function(collection){
+  if(!HAS_MSIGDBR) return(NULL)
+  fml <- names(formals(msigdbr::msigdbr))
+  args <- list(species = "Homo sapiens")
+  if("collection" %in% fml){
+    args$collection <- collection
+  } else {
+    args$category <- collection
+  }
+  do.call(msigdbr::msigdbr, args)
+}
+
+msig_term2gene <- function(collection, subcollection_regex = NULL){
+  x <- get_msigdbr_raw(collection)
+  if(is.null(x) || nrow(x) == 0) return(NULL)
+
+  sub_col <- intersect(c("gs_subcollection", "gs_subcat"), colnames(x))
+  if(!is.null(subcollection_regex) && length(sub_col) == 1L){
+    x <- x %>% filter(grepl(subcollection_regex, .data[[sub_col]], ignore.case = TRUE))
+  }
+  if(nrow(x) == 0) return(NULL)
+
+  gene_col <- intersect(c("gene_symbol", "human_gene_symbol"), colnames(x))
+  if(length(gene_col) == 0L) stop("Cannot find gene-symbol column in msigdbr output.")
+
+  x %>%
+    transmute(term = as.character(gs_name), gene = as.character(.data[[gene_col[1]]])) %>%
+    filter(!is.na(term), !is.na(gene), term != "", gene != "") %>%
+    distinct()
+}
+
+run_gsea_term2gene <- function(rank_symbol, term2gene, prefix){
+  if(is.null(term2gene) || nrow(term2gene) == 0){
+    message("Skip TERM2GENE GSEA for ", prefix, ": gene set table unavailable.")
+    return(NULL)
+  }
+  g <- suppressMessages(
+    clusterProfiler::GSEA(
+      geneList = sort(rank_symbol, decreasing = TRUE),
+      TERM2GENE = term2gene,
+      minGSSize = 10,
+      maxGSSize = 500,
+      pvalueCutoff = 1,
+      pAdjustMethod = "BH",
+      eps = 0,
+      verbose = FALSE
+    )
+  )
+  df <- as.data.frame(g) %>% as_tibble()
+  write.csv(df, file.path(out_dir, paste0(prefix, ".csv")), row.names = FALSE)
+  df
+}
+
+run_ora_term2gene <- function(genes, universe, term2gene, prefix){
+  genes <- unique(genes)
+  universe <- unique(universe)
+  if(length(genes) < 10L || is.null(term2gene) || nrow(term2gene) == 0){
+    message("Skip ORA for ", prefix, ": insufficient genes or missing TERM2GENE.")
+    return(NULL)
+  }
+  e <- suppressMessages(
+    clusterProfiler::enricher(
+      gene = genes,
+      universe = universe,
+      TERM2GENE = term2gene,
+      pvalueCutoff = 1,
+      pAdjustMethod = "BH",
+      qvalueCutoff = 1,
+      minGSSize = 10,
+      maxGSSize = 500
+    )
+  )
+  df <- as.data.frame(e) %>% as_tibble()
+  write.csv(df, file.path(out_dir, paste0(prefix, ".csv")), row.names = FALSE)
+  df
+}
+
+run_ora_go <- function(genes, universe, prefix){
+  genes <- unique(genes)
+  universe <- unique(universe)
+  if(length(genes) < 10L){
+    message("Skip GO ORA for ", prefix, ": fewer than 10 genes.")
+    return(NULL)
+  }
+  eg <- suppressMessages(
+    clusterProfiler::bitr(genes, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db::org.Hs.eg.db)
+  )
+  bg <- suppressMessages(
+    clusterProfiler::bitr(universe, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db::org.Hs.eg.db)
+  )
+  if(nrow(eg) < 10L || nrow(bg) < 100L) return(NULL)
+  e <- suppressMessages(
+    clusterProfiler::enrichGO(
+      gene = unique(eg$ENTREZID),
+      universe = unique(bg$ENTREZID),
+      OrgDb = org.Hs.eg.db::org.Hs.eg.db,
+      keyType = "ENTREZID",
+      ont = "BP",
+      pvalueCutoff = 1,
+      qvalueCutoff = 1,
+      pAdjustMethod = "BH",
+      minGSSize = 10,
+      maxGSSize = 500,
+      readable = TRUE
+    )
+  )
+  df <- as.data.frame(e) %>% as_tibble()
+  write.csv(df, file.path(out_dir, paste0(prefix, ".csv")), row.names = FALSE)
+  df
+}
+
+focus_pathways <- function(df, database_label){
+  if(is.null(df) || nrow(df) == 0) return(tibble())
+  desc_col <- if("Description" %in% colnames(df)) "Description" else if("ID" %in% colnames(df)) "ID" else NULL
+  if(is.null(desc_col)) return(tibble())
+  df %>%
+    mutate(
+      database = database_label,
+      pathway_text = toupper(as.character(.data[[desc_col]])),
+      focus_domain = case_when(
+        grepl("NEGATIVE REGULATION.*T CELL|NEGATIVE REGULATION.*LYMPHOCYTE|IMMUNOSUPPRESS|IMMUNE SUPPRESS", pathway_text) ~ "negative immune/T-cell regulation",
+        grepl("T CELL|LYMPHOCYTE", pathway_text) ~ "T-cell/lymphocyte regulation",
+        grepl("NEUTROPHIL|DEGRANULATION|PHAGOCYT|RESPIRATORY BURST|REACTIVE OXYGEN|OXIDATIVE BURST", pathway_text) ~ "neutrophil effector/ROS",
+        grepl("INFLAM|CYTOKINE|TNF|NF.?KB|INTERFERON|IL6|JAK.?STAT|COMPLEMENT", pathway_text) ~ "inflammatory signaling",
+        grepl("HYPOX|GLYCOL|OXIDATIVE PHOSPHORYLATION|FATTY ACID|ARGININ|PURINE|ADENOSINE|METABOL", pathway_text) ~ "metabolism",
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    filter(!is.na(focus_domain)) %>%
+    select(database, focus_domain, everything(), -pathway_text)
+}
+```
+
+## 中性粒状态
+
+```{r neutrophils}
+neu_cells <- colnames(pbmc)[as.character(pbmc$cell_type_combined1) %in% NEU_STATES]
+if(length(neu_cells) == 0L) stop("No predefined neutrophil cells were found.")
+
+neu <- subset(pbmc, cells = neu_cells)
+neu$neutrophil_state <- factor(as.character(neu$cell_type_combined1), levels = NEU_STATES)
+
+neu_meta <- neu@meta.data %>%
+  as.data.frame() %>%
+  rownames_to_column("cell") %>%
+  transmute(
+    cell,
+    patient = as.character(patient),
+    patient_id = as.character(patient_id),
+    sample = as.character(sample),
+    group = as.character(group),
+    neutrophil_state = as.character(neutrophil_state)
+  ) %>%
+  filter(patient %in% PATIENT_LEVELS, group %in% GROUP_LEVELS, neutrophil_state %in% NEU_STATES)
+
+cell_qc <- neu_meta %>%
+  count(patient, patient_id, sample, group, neutrophil_state, name = "n_cell") %>%
+  arrange(match(patient, PATIENT_LEVELS), match(group, GROUP_LEVELS), match(neutrophil_state, NEU_STATES))
+write.csv(cell_qc, file.path(out_dir, "00_neutrophil_state_cell_number_QC.csv"), row.names = FALSE)
+```
+
+## 状态身份pseudobulk
+
+```{r identity_model}
+run_identity_pseudobulk <- function(target_state, comparator_states, comparison_label){
+  comparator_states <- setdiff(unique(comparator_states), target_state)
+  if(length(comparator_states) == 0L) stop("Comparator state list is empty.")
+
+  meta <- neu_meta %>%
+    filter(neutrophil_state %in% c(target_state, comparator_states)) %>%
+    mutate(
+      identity = if_else(neutrophil_state == target_state, "Target", "Comparator"),
+      block_id = paste(patient, group, sep = "__")
+    )
+
+  qc <- meta %>%
+    count(patient, patient_id, sample, group, block_id, identity, name = "n_cell") %>%
+    tidyr::complete(
+      nesting(patient, patient_id, sample, group, block_id),
+      identity = c("Comparator", "Target"),
+      fill = list(n_cell = 0L)
+    ) %>%
+    pivot_wider(names_from = identity, values_from = n_cell, values_fill = 0L) %>%
+    mutate(
+      keep_block = Target >= MIN_CELLS_IDENTITY & Comparator >= MIN_CELLS_IDENTITY
+    )
+
+  write.csv(
+    qc,
+    file.path(out_dir, paste0("01_identity_QC_", sanitize_filename(comparison_label), ".csv")),
+    row.names = FALSE
+  )
+
+  keep_blocks <- qc %>% filter(keep_block) %>% pull(block_id)
+  if(length(keep_blocks) < 6L){
+    stop("Too few patient/group blocks for identity contrast ", comparison_label, ": ", length(keep_blocks))
+  }
+
+  meta <- meta %>%
+    filter(block_id %in% keep_blocks) %>%
+    mutate(
+      identity = factor(identity, levels = c("Comparator", "Target")),
+      library_id = paste(block_id, identity, sep = "__IDENTITY__")
+    )
+
+  counts <- get_assay_matrix_safe(neu, assay = "RNA", layer = "counts")
+  cells <- intersect(meta$cell, colnames(counts))
+  meta <- meta[match(cells, meta$cell), , drop = FALSE]
+  agg <- aggregate_sparse_counts(counts[, cells, drop = FALSE], meta$library_id)
+
+  pb_meta <- meta %>%
+    distinct(library_id, block_id, patient, patient_id, sample, group, identity) %>%
+    arrange(match(library_id, colnames(agg))) %>%
+    mutate(
+      block_id = factor(block_id),
+      identity = factor(identity, levels = c("Comparator", "Target"))
+    )
+  stopifnot(identical(as.character(pb_meta$library_id), colnames(agg)))
+
+  design <- model.matrix(~ block_id + identity, data = pb_meta)
+  coef_name <- "identityTarget"
+  if(!coef_name %in% colnames(design)) stop("Cannot find identityTarget coefficient.")
+
+  y <- edgeR::DGEList(counts = agg)
+  keep_gene <- edgeR::filterByExpr(y, design = design)
+  if(sum(keep_gene) < 100L) stop("Too few genes retained for ", comparison_label)
+  y <- y[keep_gene, , keep.lib.sizes = FALSE]
+  y <- edgeR::calcNormFactors(y)
+  y <- edgeR::estimateDisp(y, design, robust = TRUE)
+  fit <- edgeR::glmQLFit(y, design, robust = TRUE)
+  qlf <- edgeR::glmQLFTest(fit, coef = which(colnames(design) == coef_name))
+
+  res <- edgeR::topTags(qlf, n = Inf, sort.by = "none")$table %>%
+    rownames_to_column("gene") %>%
+    as_tibble() %>%
+    mutate(
+      comparison = comparison_label,
+      direction = case_when(
+        FDR < 0.05 & logFC > 0 ~ "Higher_in_NAMPT_MME",
+        FDR < 0.05 & logFC < 0 ~ "Higher_in_comparator",
+        TRUE ~ "NS"
+      )
+    ) %>%
+    arrange(FDR, PValue)
+
+  write.csv(
+    res,
+    file.path(out_dir, paste0("02_identity_edgeR_", sanitize_filename(comparison_label), ".csv")),
+    row.names = FALSE
+  )
+  write.csv(
+    as.data.frame(design) %>% rownames_to_column("library_id"),
+    file.path(out_dir, paste0("02_identity_design_", sanitize_filename(comparison_label), ".csv")),
+    row.names = FALSE
+  )
+
+  list(result = res, qc = qc, design = design)
+}
+identity_primary <- run_identity_pseudobulk(
+  target_state = TARGET_STATE,
+  comparator_states = setdiff(NEU_STATES, TARGET_STATE),
+  comparison_label = "NAMPT_MME_vs_all_other_neutrophils"
+)
+
+identity_summary <- identity_primary$result %>%
+  summarise(
+    n_gene_tested = n(),
+    n_higher_in_NAMPT_MME_FDR05 = sum(FDR < 0.05 & logFC > 0, na.rm = TRUE),
+    n_lower_in_NAMPT_MME_FDR05 = sum(FDR < 0.05 & logFC < 0, na.rm = TRUE)
+  )
+write.csv(identity_summary, file.path(out_dir, "02_identity_primary_summary.csv"), row.names = FALSE)
+identity_summary
+```
+
+## GSEA及ORA
+
+```{r pathways}
+identity_rank <- make_rank_vector(identity_primary$result)
+write.csv(
+  tibble(gene = names(identity_rank), rank_metric = as.numeric(identity_rank)),
+  file.path(out_dir, "03_identity_ranked_gene_list_NAMPT_MME_vs_others.csv"),
+  row.names = FALSE
+)
+
+gsea_identity_go <- run_gsea_go_bp(
+  identity_rank,
+  prefix = "03_identity_NAMPT_MME_vs_others"
+)
+
+hallmark_t2g <- NULL
+kegg_t2g <- NULL
+if(HAS_MSIGDBR){
+  hallmark_t2g <- msig_term2gene("H")
+  kegg_t2g <- msig_term2gene("C2", subcollection_regex = "KEGG")
+}
+
+gsea_identity_hallmark <- run_gsea_term2gene(
+  identity_rank,
+  hallmark_t2g,
+  prefix = "03_identity_NAMPT_MME_vs_others_GSEA_Hallmark"
+)
+
+gsea_identity_kegg <- run_gsea_term2gene(
+  identity_rank,
+  kegg_t2g,
+  prefix = "03_identity_NAMPT_MME_vs_others_GSEA_KEGG_MSigDB"
+)
+
+focus_identity <- bind_rows(
+  focus_pathways(gsea_identity_go, "GO_BP"),
+  focus_pathways(gsea_identity_hallmark, "Hallmark"),
+  focus_pathways(gsea_identity_kegg, "KEGG_MSigDB")
+) %>%
+  arrange(p.adjust, desc(abs(NES)))
+write.csv(
+  focus_identity,
+  file.path(out_dir, "03_identity_NAMPT_MME_focus_pathways.csv"),
+  row.names = FALSE
+)
+
+
+if(RUN_ORA){
+  id_res <- identity_primary$result
+  universe_genes <- id_res$gene
+  up_genes <- id_res %>% filter(FDR < 0.05, logFC > 0) %>% pull(gene)
+  down_genes <- id_res %>% filter(FDR < 0.05, logFC < 0) %>% pull(gene)
+
+  ora_go_up <- run_ora_go(up_genes, universe_genes, "04_identity_higher_in_NAMPT_MME_GO_BP_ORA")
+  ora_go_down <- run_ora_go(down_genes, universe_genes, "04_identity_lower_in_NAMPT_MME_GO_BP_ORA")
+
+  if(HAS_MSIGDBR){
+    ora_kegg_up <- run_ora_term2gene(
+      up_genes, universe_genes, kegg_t2g,
+      "04_identity_higher_in_NAMPT_MME_KEGG_ORA"
+    )
+    ora_kegg_down <- run_ora_term2gene(
+      down_genes, universe_genes, kegg_t2g,
+      "04_identity_lower_in_NAMPT_MME_KEGG_ORA"
+    )
+  }
+}
+```
+
+## 全中性粒PLE前后与MME
+
+```{r paired_PLE_MME}
+SELECTED_GENES <- c(
+  "MME", "CXCR2", "FCGR3B", "SELL", "TREM1", "NAMPT",
+  "FPR1", "CSF3R", "MMP8", "S100A8", "S100A12", "RETN"
+)
+MIN_CELLS_PER_SAMPLE_STATE <- 10L
+required_meta <- c("patient", "patient_id", "sample", "group", "cell_type_combined1")
+missing_meta <- setdiff(required_meta, colnames(pbmc@meta.data))
+if(length(missing_meta) > 0){
+  stop("PBMC object is missing metadata columns: ", paste(missing_meta, collapse = ", "))
+}
+
+neu_cells <- colnames(pbmc)[as.character(pbmc$cell_type_combined1) %in% NEU_STATES]
+if(length(neu_cells) == 0) stop("No predefined neutrophil-state cells were found.")
+
+neu_meta <- pbmc@meta.data[neu_cells, , drop = FALSE] %>%
+  as.data.frame() %>%
+  rownames_to_column("cell") %>%
+  transmute(
+    cell,
+    patient = as.character(patient),
+    patient_id = as.character(patient_id),
+    sample = as.character(sample),
+    group = as.character(group),
+    neutrophil_state = as.character(cell_type_combined1),
+    nCount_RNA = as.numeric(nCount_RNA),
+    nFeature_RNA = as.numeric(nFeature_RNA),
+    library_id = paste(patient, group, sep = "__")
+  ) %>%
+  filter(patient %in% PATIENT_LEVELS, group %in% GROUP_LEVELS)
+
+pair_qc_observed <- neu_meta %>%
+  distinct(patient, sample, group) %>%
+  count(patient, group, name = "n_sample")
+pair_qc <- tidyr::crossing(patient = PATIENT_LEVELS, group = GROUP_LEVELS) %>%
+  left_join(pair_qc_observed, by = c("patient", "group")) %>%
+  mutate(
+    n_sample = replace_na(n_sample, 0L),
+    patient_id = unname(PATIENT_ID_MAP[patient])
+  ) %>%
+  arrange(match(patient, PATIENT_LEVELS), match(group, GROUP_LEVELS))
+write.csv(pair_qc, file.path(out_dir, "00_all_neutrophil_pair_QC.csv"), row.names = FALSE)
+
+if(any(pair_qc$n_sample != 1L)){
+  stop("All-neutrophil data do not contain exactly one before and one after sample per patient. See 00_all_neutrophil_pair_QC.csv")
+}
+
+cell_qc <- neu_meta %>%
+  count(patient, patient_id, sample, group, neutrophil_state, name = "n_cell") %>%
+  arrange(match(patient, PATIENT_LEVELS), group, match(neutrophil_state, NEU_STATES))
+write.csv(cell_qc, file.path(out_dir, "00_neutrophil_state_cell_number_QC.csv"), row.names = FALSE)
+pb_all <- make_pseudobulk(pbmc, neu_meta$cell, neu_meta)
+edger_all <- run_paired_edger(pb_all$counts, pb_all$metadata)
+
+write.csv(edger_all$result,
+          file.path(out_dir, "01_all_neutrophil_paired_pseudobulk_edgeR_all_genes.csv"),
+          row.names = FALSE)
+write.csv(edger_all$keep_table,
+          file.path(out_dir, "01_all_neutrophil_filterByExpr_gene_status.csv"),
+          row.names = FALSE)
+write.csv(as.data.frame(edger_all$design) %>% rownames_to_column("library_id"),
+          file.path(out_dir, "01_all_neutrophil_paired_design_matrix.csv"),
+          row.names = FALSE)
+
+selected_result <- tibble(gene = SELECTED_GENES) %>%
+  left_join(edger_all$result, by = "gene") %>%
+  left_join(edger_all$keep_table, by = "gene")
+write.csv(selected_result,
+          file.path(out_dir, "01_all_neutrophil_selected_genes_edgeR.csv"),
+          row.names = FALSE)
+rna_data <- get_assay_matrix_safe(pbmc, assay = "RNA", layer = "data")
+rna_counts <- get_assay_matrix_safe(pbmc, assay = "RNA", layer = "counts")
+
+if(!"MME" %in% rownames(rna_counts)) stop("MME is absent from the RNA counts matrix.")
+
+selected_present <- intersect(SELECTED_GENES, rownames(edger_all$logcpm_all))
+logcpm_long <- as.data.frame(t(edger_all$logcpm_all[selected_present, , drop = FALSE])) %>%
+  rownames_to_column("library_id") %>%
+  left_join(pb_all$metadata, by = "library_id") %>%
+  pivot_longer(cols = all_of(selected_present), names_to = "gene", values_to = "logCPM")
+write.csv(logcpm_long,
+          file.path(out_dir, "02_all_neutrophil_selected_gene_pseudobulk_logCPM_long.csv"),
+          row.names = FALSE)
+
+mme_cell <- tibble(
+  cell = neu_meta$cell,
+  MME_count = as.numeric(rna_counts["MME", neu_meta$cell]),
+  MME_logexpr = as.numeric(rna_data["MME", neu_meta$cell])
+) %>%
+  left_join(neu_meta, by = "cell")
+
+mme_sample <- mme_cell %>%
+  group_by(patient, patient_id, sample, group, library_id) %>%
+  summarise(
+    n_neutrophil = n(),
+    MME_positive_cell = sum(MME_count > 0, na.rm = TRUE),
+    MME_detected_percent = mean(MME_count > 0, na.rm = TRUE) * 100,
+    mean_MME_logexpr = mean(MME_logexpr, na.rm = TRUE),
+    median_MME_logexpr = median(MME_logexpr, na.rm = TRUE),
+    median_nCount_RNA = median(nCount_RNA, na.rm = TRUE),
+    median_nFeature_RNA = median(nFeature_RNA, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    logcpm_long %>% filter(gene == "MME") %>% select(library_id, MME_pseudobulk_logCPM = logCPM),
+    by = "library_id"
+  )
+write.csv(mme_sample,
+          file.path(out_dir, "02_all_neutrophil_MME_sample_level_metrics.csv"),
+          row.names = FALSE)
+
+all_metric_long <- mme_sample %>%
+  select(patient, patient_id, sample, group,
+         MME_pseudobulk_logCPM, MME_detected_percent,
+         mean_MME_logexpr, median_MME_logexpr) %>%
+  pivot_longer(
+    cols = c(MME_pseudobulk_logCPM, MME_detected_percent,
+             mean_MME_logexpr, median_MME_logexpr),
+    names_to = "metric", values_to = "value"
+  )
+all_metric_summary <- paired_metric_summary(all_metric_long, feature_cols = "metric", value_col = "value")
+write.csv(all_metric_summary,
+          file.path(out_dir, "02_all_neutrophil_MME_paired_metric_summary.csv"),
+          row.names = FALSE)
+```
+
+## Mono和Neu前体比较
+
+```{r precursor_identity}
+get_counts_matrix_safe <- function(seu, assay = "RNA"){
+  tryCatch(
+    Seurat::GetAssayData(seu, assay = assay, layer = "counts"),
+    error = function(e) Seurat::GetAssayData(seu, assay = assay, slot = "counts")
+  )
+}
+
+build_pseudobulk <- function(seu, state_col = "identity_state", states_use,
+                             min_cells = 10L){
+  meta <- seu@meta.data %>%
+    as.data.frame() %>%
+    rownames_to_column("cell") %>%
+    transmute(
+      cell,
+      patient = as.character(patient),
+      patient_id = as.character(patient_id),
+      group = as.character(group),
+      state = as.character(.data[[state_col]])
+    ) %>%
+    filter(
+      patient %in% PATIENT_LEVELS,
+      group %in% GROUP_LEVELS,
+      state %in% states_use
+    ) %>%
+    mutate(pair_id = paste(patient, group, sep = "__"))
+
+  state_count <- meta %>%
+    count(pair_id, patient, patient_id, group, state, name = "n_cell")
+
+  valid_pairs <- state_count %>%
+    filter(n_cell >= min_cells) %>%
+    count(pair_id, name = "n_state_pass") %>%
+    filter(n_state_pass == length(states_use)) %>%
+    pull(pair_id)
+
+  meta_use <- meta %>%
+    filter(pair_id %in% valid_pairs)
+
+  if(length(valid_pairs) < 4L){
+    stop("Fewer than four patient-group pairs passed the pseudobulk cell threshold.")
+  }
+
+  counts <- get_counts_matrix_safe(seu, assay = "RNA")
+  cells_use <- intersect(colnames(counts), meta_use$cell)
+  counts <- counts[, cells_use, drop = FALSE]
+  meta_use <- meta_use[match(cells_use, meta_use$cell), , drop = FALSE]
+
+  meta_use <- meta_use %>%
+    mutate(
+      state = factor(state, levels = states_use),
+      pb_id = paste(pair_id, state, sep = "__")
+    )
+
+  pb_levels <- unique(meta_use$pb_id)
+  agg_factor <- factor(meta_use$pb_id, levels = pb_levels)
+  agg_design <- Matrix::sparse.model.matrix(~ 0 + agg_factor)
+  colnames(agg_design) <- pb_levels
+
+  pb_counts <- counts %*% agg_design
+  colnames(pb_counts) <- pb_levels
+
+  pb_meta <- meta_use %>%
+    distinct(pb_id, pair_id, patient, patient_id, group, state) %>%
+    mutate(pb_id = factor(pb_id, levels = colnames(pb_counts))) %>%
+    arrange(pb_id) %>%
+    mutate(pb_id = as.character(pb_id))
+
+  pb_meta <- pb_meta[match(colnames(pb_counts), pb_meta$pb_id), , drop = FALSE]
+
+  list(
+    counts = pb_counts,
+    meta = pb_meta,
+    state_count = state_count,
+    valid_pairs = valid_pairs
+  )
+}
+
+run_mono_vs_neu_edger <- function(pb_res){
+  pb_counts <- pb_res$counts
+  pb_meta <- pb_res$meta %>%
+    mutate(
+      pair_id = factor(pair_id),
+      state = factor(state, levels = c("Mono_Precursor", "Neu_Precursor"))
+    )
+
+  y <- edgeR::DGEList(counts = as.matrix(pb_counts))
+  design <- stats::model.matrix(~ pair_id + state, data = pb_meta)
+  keep <- edgeR::filterByExpr(y, design = design)
+  y <- y[keep, , keep.lib.sizes = FALSE]
+  y <- edgeR::calcNormFactors(y)
+  y <- edgeR::estimateDisp(y, design = design, robust = TRUE)
+  fit <- edgeR::glmQLFit(y, design = design, robust = TRUE)
+
+  coef_name <- grep("^stateNeu_Precursor$", colnames(design), value = TRUE)
+  if(length(coef_name) != 1L){
+    stop("Cannot identify the Neu_Precursor state coefficient in the edgeR design matrix.")
+  }
+
+  qlf <- edgeR::glmQLFTest(fit, coef = coef_name)
+  res <- edgeR::topTags(qlf, n = Inf, sort.by = "PValue")$table %>%
+    rownames_to_column("gene") %>%
+    transmute(
+      gene,
+      logFC_Neu_vs_Mono = logFC,
+      logFC_Mono_vs_Neu = -logFC,
+      logCPM,
+      F,
+      PValue,
+      FDR,
+      significance = case_when(
+        FDR < 0.05 & logFC_Mono_vs_Neu >= 0.5 ~ "Higher in Mono_Precursor",
+        FDR < 0.05 & logFC_Mono_vs_Neu <= -0.5 ~ "Higher in Neu_Precursor",
+        TRUE ~ "Not significant"
+      )
+    )
+
+  list(result = res, y = y, design = design, pb_meta = pb_meta)
+}
+MONO_NEU_STATES <- c("Mono_Precursor", "Neu_Precursor")
+MIN_CELLS_PER_SAMPLE_STATE <- 10L
+focus <- subset(pbmc, subset = cell_type_combined1 %in% MONO_NEU_STATES)
+focus$identity_state <- as.character(focus$cell_type_combined1)
+pb_mono_neu <- build_pseudobulk(
+  focus,
+  state_col = "identity_state",
+  states_use = MONO_NEU_STATES,
+  min_cells = MIN_CELLS_PER_SAMPLE_STATE
+)
+
+write.csv(
+  pb_mono_neu$state_count,
+  file.path(out_dir, "07_Mono_vs_Neu_pseudobulk_cell_number_QC.csv"),
+  row.names = FALSE
+)
+write.csv(
+  tibble(valid_pair_id = pb_mono_neu$valid_pairs),
+  file.path(out_dir, "07_Mono_vs_Neu_valid_patient_group_pairs.csv"),
+  row.names = FALSE
+)
+
+mono_neu_edger <- run_mono_vs_neu_edger(pb_mono_neu)
+mono_neu_de <- mono_neu_edger$result
+
+write.csv(
+  mono_neu_de,
+  file.path(out_dir, "07_Mono_Precursor_vs_Neu_Precursor_edgeR_all_genes.csv"),
+  row.names = FALSE
+)
+write.csv(
+  mono_neu_de %>% filter(significance != "Not significant"),
+  file.path(out_dir, "07_Mono_Precursor_vs_Neu_Precursor_edgeR_significant_genes.csv"),
+  row.names = FALSE
+)
+```

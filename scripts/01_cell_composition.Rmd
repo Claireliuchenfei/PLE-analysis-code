@@ -1,0 +1,61 @@
+---
+title: "PLE: cell composition"
+output: html_document
+---
+
+展示样本级细胞组成计算及患者内配对比较。分母明确区分总PBMC和直接父谱系；主要输出CSV。
+
+```{r working_directory, include=FALSE}
+if(dir.exists("scripts") && file.exists("tmp/20260730.pbmc.seurat.annotated.rds")){
+  knitr::opts_knit$set(root.dir = normalizePath("scripts"))
+  setwd("scripts")
+}
+```
+
+## 读取注释对象
+
+```{r setup}
+source("00_setup.R")
+
+pbmc <- load_pbmc()
+out_dir <- "../output/01_cell_composition"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## 细胞数
+
+```{r cell_counts}
+write.csv(as.data.frame(table(patient = pbmc$patient, group = pbmc$group)), file.path(out_dir, "paired_cell_counts.csv"), row.names = FALSE)
+```
+
+## 全局与谱系内组成
+
+```{r composition}
+prop_state <- make_prop_table(pbmc, "cell_type_combined1")
+write.csv(prop_state, file.path(out_dir, "cell_state_percent_of_PBMC.csv"), row.names = FALSE)
+prop_lineage <- make_lineage_prop_table(prop_state)
+lineage_stats <- paired_summary(prop_lineage, feature_col = "broad_lineage", value_col = "percent_of_PBMC")
+write.csv(prop_lineage, file.path(out_dir, "broad_lineage_percent.csv"), row.names = FALSE)
+write.csv(lineage_stats$summary, file.path(out_dir, "broad_lineage_paired_statistics.csv"), row.names = FALSE)
+
+within_parent <- bind_rows(
+  make_within_lineage_table(prop_state, MONO_STATES, "Monocyte/DC"),
+  make_within_lineage_table(prop_state, NEU_STATES, "Neutrophil"),
+  make_within_lineage_table(prop_state, TNK_STATES1, "T/NK")
+)
+within_stats <- paired_summary(within_parent, value_col = "percent_within_lineage")
+write.csv(within_parent, file.path(out_dir, "states_within_parent_lineage.csv"), row.names = FALSE)
+write.csv(within_stats$summary, file.path(out_dir, "states_within_parent_paired_statistics.csv"), row.names = FALSE)
+write.csv(within_stats$paired, file.path(out_dir, "states_within_parent_paired_delta.csv"), row.names = FALSE)
+```
+
+## T细胞细分组成
+
+```{r T_composition}
+prop_fine <- make_prop_table(pbmc, "cell_type_combined2")
+prop_t_fine <- make_within_parent_table(prop_fine, TNK_FINE_PARENT_MAP)
+write.csv(prop_t_fine, file.path(out_dir, "T_fine_states_within_parent.csv"), row.names = FALSE)
+cd8_fine <- prop_t_fine %>% filter(cell_type %in% CD8_FINE_STATES)
+cd8_stats <- paired_summary(cd8_fine, value_col = "percent_within_parent")
+write.csv(cd8_stats$summary, file.path(out_dir, "CD8_fine_state_paired_statistics.csv"), row.names = FALSE)
+```
