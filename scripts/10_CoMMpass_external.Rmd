@@ -1,0 +1,421 @@
+---
+title: "PLE: optional external CoMMpass IA24 analysis"
+output: html_document
+---
+
+Optional analysis of externally obtained CoMMpass IA24 data. This file is
+independent of the in-house PBMC analysis. It covers diagnostic-sample selection,
+TMM/logCPM normalization, fixed signature scoring, survival models and immune
+associations. Outputs are analysis tables and fitted-model objects.
+
+Use the unchanged `10_CoMMpass_helpers.R` and `00_setup.R`. Obtain the external
+counts and survival records from their original source; the helpers define their
+filenames and the `PLE_COMMPASS_CLINICAL_DIR` setting. Clinical models use one
+harmonized row per patient in `clinical_covariates.csv` in that same directory:
+
+| Column | Values |
+| --- | --- |
+| `patient_id` | Public CoMMpass patient ID |
+| `age_at_diagnosis` | Numeric age in years |
+| `sex` | `Female` / `Male` |
+| `ISS_stage` | Directly recorded `I` / `II` / `III` |
+| `FISH_high_risk_strict` (optional) | `Standard` / `High`, or `0` / `1` |
+| `FISH_high_risk_lenient` (optional) | `Standard` / `High`, or `0` / `1` |
+
+Missing values remain NA. FISH categories must be curated from the original
+cytogenetic records before using this script. Full multi-format clinical/FISH
+file preparation is outside this basic code package.
+
+```{r working_directory, include=FALSE}
+if(dir.exists("scripts") && file.exists("scripts/10_CoMMpass_helpers.R")){
+  knitr::opts_knit$set(root.dir = normalizePath("scripts"))
+  setwd("scripts")
+}
+```
+
+## External inputs
+
+```{r setup}
+source("10_CoMMpass_helpers.R")
+out_dir <- "../output/10_CoMMpass"
+tmp_dir <- "../tmp/10_CoMMpass"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(tmp_dir, recursive = TRUE, showWarnings = FALSE)
+MIN_MODEL_N <- 100
+MIN_MODEL_EVENTS <- 30
+```
+
+## Normalization and scoring
+
+```{r scores}
+expr_obj <- read_count_matrix(expr_file_counts)
+count_mat_all <- expr_obj$counts
+
+expr_summary <- tibble(
+  expression_file = expr_file_counts,
+  gene_column_used = expr_obj$gene_col,
+  raw_n_genes = expr_obj$raw_n_genes,
+  n_genes_after_symbol_aggregation = expr_obj$n_genes_after_symbol_aggregation,
+  n_expression_columns = ncol(count_mat_all)
+)
+write_csv(expr_summary, file.path(out_dir, "00_expression_matrix_summary.csv"))
+expr_summary
+
+sample_map_all <- make_sample_mapping(colnames(count_mat_all))
+write_csv(sample_map_all, file.path(out_dir, "01_sample_mapping_all_expression_columns.csv"))
+
+initial_map <- select_initial_biopsy_samples(sample_map_all)
+write_csv(initial_map, file.path(out_dir, "02_selected_initial_biopsy_samples.csv"))
+
+initial_samples <- intersect(initial_map$sample_id, colnames(count_mat_all))
+if (length(initial_samples) < 20) stop("Too few initial-biopsy expression samples were retained: ", length(initial_samples))
+
+count_mat <- count_mat_all[, initial_samples, drop = FALSE]
+rm(count_mat_all); gc()
+
+initial_selection_summary <- tibble(
+  n_selected_expression_samples = ncol(count_mat),
+  n_unique_patients = dplyr::n_distinct(initial_map$patient_id),
+  n_visit1 = sum(initial_map$visit_id == 1, na.rm = TRUE),
+  n_explicit_baseline_text = sum(initial_map$explicit_baseline_text, na.rm = TRUE)
+)
+write_csv(initial_selection_summary, file.path(out_dir, "03_initial_biopsy_selection_summary.csv"))
+initial_selection_summary
+
+log_expr <- normalize_counts_tmm_logcpm(count_mat)
+rm(count_mat); gc()
+
+norm_summary <- tibble(
+  n_genes_after_filter = nrow(log_expr),
+  n_initial_samples = ncol(log_expr),
+  min_logCPM = min(log_expr, na.rm = TRUE),
+  median_logCPM = median(log_expr, na.rm = TRUE),
+  max_logCPM = max(log_expr, na.rm = TRUE)
+)
+write_csv(norm_summary, file.path(out_dir, "04_TMM_logCPM_summary.csv"))
+norm_summary
+
+avail <- signature_availability(log_expr)
+write_csv(avail, file.path(out_dir, "05_signature_gene_availability.csv"))
+avail
+
+# Separate long-format gene availability for easy auditing.
+gene_avail_long <- purrr::imap_dfr(signature_list, function(g, nm) {
+  g <- clean_gene_symbol(g)
+  tibble(
+    signature = nm,
+    gene = g,
+    present = g %in% rownames(log_expr)
+  )
+})
+write_csv(gene_avail_long, file.path(out_dir, "06_signature_gene_availability_long.csv"))
+
+if (!all(avail$score_allowed[avail$signature %in% c("Rivera2025_mature_neutrophil", "Rivera2025_immature_neutrophil", "PLE_NAMPT_MME_core")])) {
+  warning("At least one primary signature has <70% of genes available. Inspect 05_signature_gene_availability.csv before interpreting survival.")
+}
+
+score_sample <- score_all_signatures(log_expr) %>%
+  dplyr::left_join(initial_map %>% dplyr::select(sample_id, patient_id, visit_id, initial_biopsy_flag), by = "sample_id") %>%
+  dplyr::mutate(
+    Rivera2025_mature_minus_immature = Rivera2025_mature_neutrophil - Rivera2025_immature_neutrophil,
+    PLE_NAMPT_MME_minus_Rivera_immature = PLE_NAMPT_MME_core - Rivera2025_immature_neutrophil
+  )
+
+write_csv(score_sample, file.path(out_dir, "07_initial_biopsy_sample_level_signature_scores.csv"))
+
+# One patient-level row. If technical baseline replicates occur, average their scores.
+score_cols <- setdiff(names(score_sample), c("sample_id", "patient_id", "visit_id", "initial_biopsy_flag"))
+patient_score <- score_sample %>%
+  dplyr::filter(!is.na(patient_id)) %>%
+  dplyr::group_by(patient_id) %>%
+  dplyr::summarise(
+    n_initial_expression_samples = n(),
+    dplyr::across(all_of(score_cols), ~ mean(as.numeric(.x), na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(dplyr::across(all_of(score_cols), ~ ifelse(is.nan(.x), NA_real_, .x)))
+
+write_csv(patient_score, file.path(out_dir, "08_patient_level_initial_biopsy_signature_scores.csv"))
+saveRDS(patient_score, file.path(tmp_dir, "patient_level_initial_biopsy_signature_scores.rds"))
+
+patient_score_summary <- patient_score %>%
+  dplyr::summarise(
+    n_patients = n(),
+    n_with_Rivera_mature = sum(is.finite(Rivera2025_mature_neutrophil)),
+    n_with_Rivera_immature = sum(is.finite(Rivera2025_immature_neutrophil)),
+    n_with_PLE_core = sum(is.finite(PLE_NAMPT_MME_core))
+  )
+write_csv(patient_score_summary, file.path(out_dir, "09_patient_score_summary.csv"))
+patient_score_summary
+```
+
+## Survival analysis
+
+OS is the primary endpoint; PFS is secondary. Eight continuous score tests are
+BH-adjusted separately within each endpoint. The selected cutoff is estimated
+from the supplied cohort with `minprop = 0.15`; reported manuscript cutoffs and
+sample counts are results, not fixed analysis inputs.
+
+```{r survival}
+score_df <- patient_score
+surv_df <- read_survival_table()
+merged <- inner_join(score_df, surv_df, by = "patient_id")
+all_metrics <- intersect(unique(c(survival_primary_metrics, survival_secondary_metrics)), names(merged))
+cox_continuous <- expand_grid(endpoint = c("OS", "PFS"), metric = all_metrics) %>%
+  pmap_dfr(~ cox_continuous_one(merged, ..1, ..2)) %>%
+  group_by(endpoint) %>% mutate(p_BH_all_metrics = p.adjust(p, method = "BH")) %>% ungroup()
+write_csv(cox_continuous, file.path(out_dir, "continuous_Cox_OS_PFS.csv"))
+
+# Selected cutpoints are exploratory; log-rank P values do not correct
+# for searching over cutpoints. Median/upper-tertile splits are sensitivities.
+library(survminer)
+km_models <- list()
+group_stats <- list()
+group_assignments <- list()
+for (endpoint in c("OS", "PFS")) {
+  for (metric in all_metrics) {
+    d <- merged %>%
+      transmute(patient_id, time_months = .data[[paste0(endpoint, "_time_months")]],
+                event = .data[[paste0(endpoint, "_event")]], score = .data[[metric]]) %>%
+      filter(is.finite(time_months), time_months >= 0, !is.na(event), is.finite(score))
+    if (nrow(d) < 20 || n_distinct(d$event) < 2 || sd(d$score) == 0) next
+    cp <- surv_cutpoint(d, time = "time_months", event = "event",
+                       variables = "score", minprop = OPTIMAL_CUT_MINPROP)
+    cutpoints <- c(optimal = as.numeric(cp$cutpoint["score", "cutpoint"]),
+                   median = median(d$score),
+                   upper_tertile = as.numeric(quantile(d$score, 2/3, type = 7)))
+    for (method in names(cutpoints)) {
+      cut_value <- unname(cutpoints[method])
+      dg <- d %>% mutate(group = factor(if_else(score > cut_value, "High", "Low"),
+                                        levels = c("Low", "High")))
+      if (n_distinct(dg$group) < 2) next
+      key <- paste(endpoint, metric, method, sep = "__")
+      km_models[[key]] <- survfit(Surv(time_months, event) ~ group, data = dg)
+      fit_group <- coxph(Surv(time_months, event) ~ group, data = dg)
+      sm <- summary(fit_group)
+      group_stats[[key]] <- tibble(
+        endpoint, metric, method, cutpoint = cut_value, n = nrow(dg),
+        events = sum(dg$event == 1), n_low = sum(dg$group == "Low"),
+        n_high = sum(dg$group == "High"), logrank_p = safe_logrank_p(dg),
+        HR_high_vs_low = unname(sm$coef[1, "exp(coef)"]),
+        lower95 = unname(sm$conf.int[1, "lower .95"]),
+        upper95 = unname(sm$conf.int[1, "upper .95"]),
+        cox_p = unname(sm$coef[1, "Pr(>|z|)"])
+      )
+      group_assignments[[key]] <- dg %>% mutate(endpoint, metric, method, cutpoint = cut_value)
+    }
+  }
+}
+write_csv(bind_rows(group_stats), file.path(out_dir, "grouped_survival_OS_PFS.csv"))
+write_csv(bind_rows(group_assignments), file.path(out_dir, "survival_group_assignments.csv"))
+saveRDS(km_models, file.path(tmp_dir, "KM_models_OS_PFS.rds"))
+```
+
+## Signature associations
+
+```{r association}
+neut_metrics <- intersect(c("Rivera2025_mature_neutrophil", "Rivera2025_immature_neutrophil", "Rivera2025_mature_minus_immature", "PLE_NAMPT_MME_core"), names(score_df))
+tcell_metrics <- intersect(c("Tcell_activation_Rivera2025", "Tcell_exhaustion_Rivera2025"), names(score_df))
+cor_results <- expand_grid(neutrophil_metric = neut_metrics, tcell_metric = tcell_metrics) %>%
+  dplyr::mutate(
+    n = map2_int(neutrophil_metric, tcell_metric, ~ sum(complete.cases(score_df[, c(.x, .y)]))),
+    rho = map2_dbl(neutrophil_metric, tcell_metric, ~ suppressWarnings(
+      cor(score_df[[.x]], score_df[[.y]], method = "spearman", use = "pairwise.complete.obs")
+    )),
+    p = map2_dbl(neutrophil_metric, tcell_metric, ~ suppressWarnings(
+      cor.test(score_df[[.x]], score_df[[.y]], method = "spearman", exact = FALSE)$p.value
+    ))
+  ) %>%
+  dplyr::mutate(p_BH = p.adjust(p, method = "BH")) %>%
+  dplyr::arrange(p)
+
+write_csv(cor_results, file.path(out_dir, "01_neutrophil_vs_Tcell_signature_spearman.csv"))
+cor_results
+
+# Concordance of the two mature programs is reported separately from the
+# prespecified eight-test neutrophil/T-cell immune-association family.
+core_mature_test <- cor.test(score_df$PLE_NAMPT_MME_core,
+                            score_df$Rivera2025_mature_neutrophil,
+                            method = "spearman", exact = FALSE)
+write_csv(tibble(
+  n = sum(complete.cases(score_df[, c("PLE_NAMPT_MME_core", "Rivera2025_mature_neutrophil")])),
+  rho = unname(core_mature_test$estimate), p = core_mature_test$p.value
+), file.path(out_dir, "core_vs_published_mature_concordance.csv"))
+```
+
+## Clinical adjustment and sensitivity models
+
+Raw mature-neutrophil and PLE core scores are adjusted for the immature score,
+then age/sex and age/sex/ISS. The mature-minus-immature axes use the same clinical
+tiers without adding the immature score again. Residualized scores and available
+strict/lenient FISH risk tiers are sensitivity analyses. The primary clinical
+tier remains age + sex + directly recorded ISS.
+
+All numeric model terms are standardized on the survival-linked cohort before
+complete-case filtering for each model. The original minimums are 100 patients
+and 30 events; missing values are not imputed. Report score HRs per SD and
+Schoenfeld proportional-hazards diagnostics. BH adjustment is separate for OS
+and PFS over the successfully fitted model family. The manuscript data yielded
+24 fitted models per endpoint; the exported family-size table records the
+number supported by the supplied clinical/FISH data.
+
+```{r clinical_inputs}
+clinical <- read_csv(file.path(clinical_dir, "clinical_covariates.csv"),
+                     show_col_types = FALSE)
+stopifnot(all(c("patient_id", "age_at_diagnosis", "sex", "ISS_stage") %in% names(clinical)))
+clinical <- clinical %>%
+  mutate(patient_id = standardize_mmrf_id(patient_id),
+         age_at_diagnosis = as.numeric(age_at_diagnosis),
+         sex = factor(sex, levels = c("Female", "Male")),
+         ISS_stage = factor(ISS_stage, levels = c("I", "II", "III")))
+stopifnot(!anyNA(clinical$patient_id), !anyDuplicated(clinical$patient_id))
+fish_cols <- intersect(c("FISH_high_risk_strict", "FISH_high_risk_lenient"), names(clinical))
+for (v in fish_cols) {
+  x <- as.character(clinical[[v]])
+  x[x %in% "0"] <- "Standard"
+  x[x %in% "1"] <- "High"
+  clinical[[v]] <- factor(x, levels = c("Standard", "High"))
+}
+dat <- merged %>% left_join(clinical, by = "patient_id")
+
+# Residualize on all available score pairs, before model complete-case filtering.
+make_residual_score <- function(df, y, x, out_name) {
+  ok <- complete.cases(df[, c(y, x)])
+  df[[out_name]] <- NA_real_
+  if (sum(ok) >= 50) {
+    fit <- lm(df[[y]][ok] ~ df[[x]][ok])
+    df[[out_name]][ok] <- residuals(fit)
+  }
+  df
+}
+dat <- make_residual_score(dat, "PLE_NAMPT_MME_core", "Rivera2025_immature_neutrophil",
+                           "PLE_core_resid_on_immature")
+dat <- make_residual_score(dat, "Rivera2025_mature_neutrophil", "Rivera2025_immature_neutrophil",
+                           "Rivera_mature_resid_on_immature")
+write_csv(dat, file.path(out_dir, "merged_scores_survival_clinical.csv"))
+```
+
+```{r adjusted_Cox_helper}
+zscore_numeric <- function(x) {
+  x <- as.numeric(x)
+  s <- sd(x, na.rm = TRUE)
+  if (!is.finite(s) || s == 0) return(rep(NA_real_, length(x)))
+  as.numeric(scale(x))
+}
+
+fit_adjusted_cox <- function(df, endpoint, main_metric, adjustment_terms, model_name) {
+  time_col <- paste0(endpoint, "_time_months")
+  event_col <- paste0(endpoint, "_event")
+  needed <- unique(c(time_col, event_col, main_metric, adjustment_terms))
+  d <- df %>% dplyr::select(all_of(needed))
+  scale_terms <- intersect(c(main_metric, "Rivera2025_immature_neutrophil",
+                            "age_at_diagnosis"), names(d))
+  for (v in scale_terms) d[[v]] <- zscore_numeric(d[[v]])
+  d <- drop_na(d)
+  n_events <- sum(d[[event_col]] == 1)
+  # Record skipped models as well as fitted models for the family-size audit.
+  result <- tibble(endpoint, model = model_name, main_metric,
+                   adjustments = paste(adjustment_terms, collapse = ";"),
+                   n = nrow(d), events = n_events,
+                   HR = NA_real_, CI_low = NA_real_, CI_high = NA_real_, p = NA_real_,
+                   PH_main_p = NA_real_, PH_global_p = NA_real_, AIC = NA_real_, note = "")
+  if (nrow(d) < MIN_MODEL_N || n_events < MIN_MODEL_EVENTS) {
+    return(mutate(result, note = "insufficient_patients_or_events"))
+  }
+  if (!is.finite(sd(d[[main_metric]])) || sd(d[[main_metric]]) == 0) {
+    return(mutate(result, note = "constant_score"))
+  }
+  bad_adj <- adjustment_terms[vapply(adjustment_terms, function(v) {
+    n_distinct(d[[v]]) < 2
+  }, logical(1))]
+  if (length(bad_adj)) {
+    return(mutate(result, note = paste0("adjustment_no_variation: ", paste(bad_adj, collapse = ","))))
+  }
+  rhs <- paste(sprintf("`%s`", c(main_metric, adjustment_terms)), collapse = " + ")
+  f <- as.formula(paste0("survival::Surv(`", time_col, "`, `", event_col, "`) ~ ", rhs))
+  fit <- tryCatch(coxph(f, data = d, x = TRUE), error = function(e) e)
+  if (inherits(fit, "error")) return(mutate(result, note = paste0("cox_error: ", fit$message)))
+  sm <- summary(fit)
+  idx <- match(main_metric, gsub("`", "", rownames(sm$coef), fixed = TRUE))
+  result$HR <- sm$coef[idx, "exp(coef)"]
+  result$CI_low <- sm$conf.int[idx, "lower .95"]
+  result$CI_high <- sm$conf.int[idx, "upper .95"]
+  result$p <- sm$coef[idx, "Pr(>|z|)"]
+  result$AIC <- AIC(fit)
+  ph <- tryCatch(cox.zph(fit), error = function(e) NULL)
+  if (!is.null(ph)) {
+    rn <- gsub("`", "", rownames(ph$table), fixed = TRUE)
+    result$PH_main_p <- ph$table[match(main_metric, rn), "p"]
+    result$PH_global_p <- ph$table[match("GLOBAL", rn), "p"]
+  }
+  result
+}
+```
+
+```{r adjusted_Cox_model_plan}
+clinical_sets <- list(age_sex = c("age_at_diagnosis", "sex"),
+                      age_sex_ISS = c("age_at_diagnosis", "sex", "ISS_stage"))
+fish_sets <- list(
+  age_sex_ISS_FISH_strict = c("age_at_diagnosis", "sex", "ISS_stage", "FISH_high_risk_strict"),
+  age_sex_ISS_FISH_lenient = c("age_at_diagnosis", "sex", "ISS_stage", "FISH_high_risk_lenient")
+)
+fish_sets <- fish_sets[vapply(fish_sets, function(x) all(x %in% names(dat)), logical(1))]
+raw_mature_metrics <- c("Rivera2025_mature_neutrophil", "PLE_NAMPT_MME_core")
+difference_metrics <- c("Rivera2025_mature_minus_immature", "PLE_NAMPT_MME_minus_Rivera_immature")
+residual_metrics <- c("Rivera_mature_resid_on_immature", "PLE_core_resid_on_immature")
+
+# The same model tiers are used for each mature-state program and endpoint.
+model_plan <- map_dfr(c(raw_mature_metrics, difference_metrics, residual_metrics), function(metric) {
+  family <- if (metric %in% raw_mature_metrics) "raw" else
+    if (metric %in% difference_metrics) "difference" else "residual"
+  base_adj <- if (family == "raw") "Rivera2025_immature_neutrophil" else character(0)
+  base_name <- switch(family, raw = "immature_adjusted",
+                      difference = "unadjusted_difference_axis", residual = "unadjusted_residual_axis")
+  clinical_prefix <- switch(family, raw = "immature_plus_",
+                            difference = "difference_plus_", residual = "residual_plus_")
+  tiers <- c(setNames(list(character(0)), base_name),
+             setNames(clinical_sets, paste0(clinical_prefix, names(clinical_sets))))
+  if (length(fish_sets)) {
+    tiers <- c(tiers, setNames(fish_sets, paste0("FISH_sensitivity_", clinical_prefix, names(fish_sets))))
+  }
+  imap_dfr(tiers, function(adj, model) {
+    tibble(main_metric = metric, model = model,
+           adjustment_terms = list(unique(c(base_adj, adj))))
+  })
+})
+write_csv(model_plan %>% mutate(adjustments = map_chr(adjustment_terms, paste, collapse = ";")) %>%
+            dplyr::select(-adjustment_terms), file.path(out_dir, "Cox_model_plan.csv"))
+```
+
+```{r adjusted_Cox_OS_PFS}
+cox_all <- map_dfr(c("OS", "PFS"), function(endpoint) {
+  pmap_dfr(model_plan, function(main_metric, model, adjustment_terms) {
+    fit_adjusted_cox(dat, endpoint, main_metric, adjustment_terms, model)
+  })
+})
+cox_fitted <- cox_all %>%
+  filter(note == "", is.finite(p)) %>%
+  group_by(endpoint) %>%
+  mutate(p_BH_within_endpoint = p.adjust(p, method = "BH"),
+         n_models_in_BH_family = n()) %>% ungroup()
+cox_all <- cox_all %>% left_join(
+  cox_fitted %>% dplyr::select(endpoint, model, main_metric,
+                              p_BH_within_endpoint, n_models_in_BH_family),
+  by = c("endpoint", "model", "main_metric")
+)
+write_csv(cox_all, file.path(out_dir, "multivariable_Cox_all_models_OS_PFS.csv"))
+
+family_sizes <- cox_all %>% group_by(endpoint) %>%
+  summarise(n_planned_models = n(), n_fitted_models = sum(is.finite(p)),
+            n_skipped_or_failed = sum(!is.finite(p)),
+            manuscript_fitted_models = 24L, .groups = "drop")
+write_csv(family_sizes, file.path(out_dir, "multivariable_Cox_BH_family_sizes.csv"))
+
+# Explicit primary clinical tier; FISH models remain sensitivity analyses.
+clinical_models <- cox_all %>% filter(model %in% c(
+  "immature_plus_age_sex_ISS", "difference_plus_age_sex_ISS", "residual_plus_age_sex_ISS"
+))
+write_csv(clinical_models, file.path(out_dir, "Cox_age_sex_ISS_models_OS_PFS.csv"))
+family_sizes
+```
+
